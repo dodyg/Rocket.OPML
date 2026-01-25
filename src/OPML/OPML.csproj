@@ -1,9 +1,9 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <PackageId>Rocket.OPML</PackageId>
-    <Version>1.0.0</Version>
-    <Authors>Rocket</Authors>
+    <Version>0.1-alpha</Version>
+    <Authors>Dody Gunawinata</Authors>
     <Description>A modern .NET library for parsing, manipulating, and serializing OPML 2.0 documents</Description>
     <PackageTags>opml;xml;syndication;rss;outline</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -14,6 +14,8 @@
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <Deterministic>true</Deterministic>
+    <Title>Rocket OPML </Title>
+    <RepositoryUrl>https://github.com/dodyg/Rocket.OPML</RepositoryUrl>
   </PropertyGroup>
 
   <ItemGroup>
