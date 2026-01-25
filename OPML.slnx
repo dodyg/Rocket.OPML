@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OPML/OPML.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OPML.Tests/OPML.Tests.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/OPML.Benchmarks/OPML.Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/OPML.Samples/OPML.Samples.csproj" />
+  </Folder>
+</Solution>

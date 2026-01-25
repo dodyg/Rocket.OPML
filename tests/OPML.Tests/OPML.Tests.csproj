@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Disable warnings not applicable to test code -->
+    <NoWarn>$(NoWarn);CA1707;CA1822;CA1847</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="TUnit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OPML\OPML.csproj" />
+  </ItemGroup>
+
+</Project>
