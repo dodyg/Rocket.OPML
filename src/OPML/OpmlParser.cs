@@ -2,7 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
-using System.Xml;
+using CloudNimble.Text.Xml;
 using Microsoft.Extensions.Logging;
 
 namespace Rocket.OPML;
@@ -30,71 +30,8 @@ internal static partial class OpmlParser
         OpmlParserOptions options,
         CancellationToken cancellationToken)
     {
-        var diagnostics = ImmutableList<ParseDiagnostic>.Empty.ToBuilder();
-        var settings = CreateXmlReaderSettings(options);
-
-        try
-        {
-            using var reader = XmlReader.Create(stream, settings);
-
-            // Move to root element
-            while (await reader.ReadAsync())
-            {
-                if (reader.NodeType == XmlNodeType.Element)
-                {
-                    break;
-                }
-            }
-
-            if (reader.NodeType != XmlNodeType.Element || !string.Equals(reader.LocalName, "opml", StringComparison.OrdinalIgnoreCase))
-            {
-                return ParseResult<OpmlDocument>.Failure(ParseErrorCode.MissingOpmlElement, "Root element must be 'opml'");
-            }
-
-            var version = reader.GetAttribute("version");
-            if (string.IsNullOrEmpty(version))
-            {
-                diagnostics.Add(ParseDiagnostic.Warning(ParseErrorCode.MissingVersion, "Missing version attribute, assuming 2.0"));
-            }
-            else if (version != "2.0" && version != "1.0" && version != "1.1")
-            {
-                diagnostics.Add(ParseDiagnostic.Warning(ParseErrorCode.UnsupportedVersion, $"Unsupported version '{version}', parsing as 2.0"));
-            }
-
-            Head? head = null;
-            Body? body = null;
-
-            while (await reader.ReadAsync())
-            {
-                if (reader.NodeType == XmlNodeType.Element)
-                {
-                    switch (reader.LocalName.ToLowerInvariant())
-                    {
-                        case "head":
-                            head = await ParseHeadAsync(reader, options, diagnostics, cancellationToken);
-                            break;
-                        case "body":
-                            body = await ParseBodyAsync(reader, options, diagnostics, 0, cancellationToken);
-                            break;
-                    }
-                }
-            }
-
-            if (body is null)
-            {
-                return ParseResult<OpmlDocument>.Failure(ParseErrorCode.MissingBody, "Missing required 'body' element");
-            }
-
-            var document = new OpmlDocument(head ?? Head.Empty, body);
-
-            LogDiagnostics(options.Logger, diagnostics);
-
-            return ParseResult<OpmlDocument>.Success(document, diagnostics.ToImmutable());
-        }
-        catch (XmlException)
-        {
-            throw; // Let XmlException bubble up as per spec
-        }
+        var buffer = await ReadAllBytesAsync(stream, options, cancellationToken);
+        return ParseCore(buffer, options, cancellationToken);
     }
 
     public static async Task<Head> GetHeadAsync(
@@ -102,29 +39,149 @@ internal static partial class OpmlParser
         OpmlParserOptions options,
         CancellationToken cancellationToken)
     {
-        var diagnostics = ImmutableList<ParseDiagnostic>.Empty.ToBuilder();
-        var settings = CreateXmlReaderSettings(options);
+        var buffer = await ReadAllBytesAsync(stream, options, cancellationToken);
+        return GetHeadCore(buffer, options, cancellationToken);
+    }
 
-        using var reader = XmlReader.Create(stream, settings);
+    public static async IAsyncEnumerable<OutlineNode> StreamOutlinesAsync(
+        Stream stream,
+        OpmlParserOptions options,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var buffer = await ReadAllBytesAsync(stream, options, cancellationToken);
 
-        // Move to root element
-        while (await reader.ReadAsync())
+        // Utf8XmlReader is a ref struct and cannot live across a yield, so the outlines are
+        // collected synchronously from the in-memory buffer and then yielded.
+        var nodes = CollectOutlines(buffer, options, cancellationToken);
+
+        foreach (var node in nodes)
         {
-            if (reader.NodeType == XmlNodeType.Element && string.Equals(reader.LocalName, "opml", StringComparison.OrdinalIgnoreCase))
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return node;
+        }
+    }
+
+    private static async Task<byte[]> ReadAllBytesAsync(Stream stream, OpmlParserOptions options, CancellationToken cancellationToken)
+    {
+        using var memory = new MemoryStream();
+        var chunk = new byte[81920];
+
+        while (true)
+        {
+            var read = await stream.ReadAsync(chunk.AsMemory(), cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            memory.Write(chunk, 0, read);
+
+            // Stop buffering once the limit is exceeded; the reader reports the violation.
+            if (options.MaxDocumentSize > 0 && memory.Length > options.MaxDocumentSize)
             {
                 break;
             }
         }
 
-        while (await reader.ReadAsync())
+        return memory.ToArray();
+    }
+
+    private static ParseResult<OpmlDocument> ParseCore(byte[] buffer, OpmlParserOptions options, CancellationToken cancellationToken)
+    {
+        var diagnostics = ImmutableList<ParseDiagnostic>.Empty.ToBuilder();
+        var reader = new Utf8XmlReader(buffer, CreateReaderOptions(options));
+
+        // Move to root element
+        while (reader.Read())
         {
-            if (reader.NodeType == XmlNodeType.Element && string.Equals(reader.LocalName, "head", StringComparison.OrdinalIgnoreCase))
+            if (reader.TokenType == XmlTokenType.StartElement)
             {
-                return await ParseHeadAsync(reader, options, diagnostics, cancellationToken);
+                break;
+            }
+        }
+
+        if (reader.TokenType != XmlTokenType.StartElement || !LocalNameIs(ref reader, "opml"))
+        {
+            return ParseResult<OpmlDocument>.Failure(ParseErrorCode.MissingOpmlElement, "Root element must be 'opml'");
+        }
+
+        var rootDepth = reader.CurrentDepth;
+        var rootIsEmpty = reader.IsEmptyElement;
+        var version = ReadAttributes(ref reader).Get("version");
+
+        if (string.IsNullOrEmpty(version))
+        {
+            diagnostics.Add(ParseDiagnostic.Warning(ParseErrorCode.MissingVersion, "Missing version attribute, assuming 2.0"));
+        }
+        else if (version != "2.0" && version != "1.0" && version != "1.1")
+        {
+            diagnostics.Add(ParseDiagnostic.Warning(ParseErrorCode.UnsupportedVersion, $"Unsupported version '{version}', parsing as 2.0"));
+        }
+
+        Head? head = null;
+        Body? body = null;
+
+        while (!rootIsEmpty && reader.Read())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (reader.TokenType == XmlTokenType.EndElement && reader.CurrentDepth == rootDepth)
+            {
+                break;
+            }
+
+            if (reader.TokenType == XmlTokenType.StartElement)
+            {
+                if (LocalNameIs(ref reader, "head"))
+                {
+                    head = ParseHead(ref reader, diagnostics, cancellationToken);
+                }
+                else if (LocalNameIs(ref reader, "body"))
+                {
+                    body = ParseBody(ref reader, options, diagnostics, 0, cancellationToken);
+                }
+                else if (!reader.IsEmptyElement)
+                {
+                    reader.Skip();
+                }
+            }
+        }
+
+        if (body is null)
+        {
+            return ParseResult<OpmlDocument>.Failure(ParseErrorCode.MissingBody, "Missing required 'body' element");
+        }
+
+        var document = new OpmlDocument(head ?? Head.Empty, body);
+
+        LogDiagnostics(options.Logger, diagnostics);
+
+        return ParseResult<OpmlDocument>.Success(document, diagnostics.ToImmutable());
+    }
+
+    private static Head GetHeadCore(byte[] buffer, OpmlParserOptions options, CancellationToken cancellationToken)
+    {
+        var diagnostics = ImmutableList<ParseDiagnostic>.Empty.ToBuilder();
+        var reader = new Utf8XmlReader(buffer, CreateReaderOptions(options));
+
+        // Move to root element
+        while (reader.Read())
+        {
+            if (reader.TokenType == XmlTokenType.StartElement && LocalNameIs(ref reader, "opml"))
+            {
+                break;
+            }
+        }
+
+        while (reader.Read())
+        {
+            if (reader.TokenType == XmlTokenType.StartElement && LocalNameIs(ref reader, "head"))
+            {
+                return ParseHead(ref reader, diagnostics, cancellationToken);
             }
 
             // Stop if we hit body (head comes before body)
-            if (reader.NodeType == XmlNodeType.Element && string.Equals(reader.LocalName, "body", StringComparison.OrdinalIgnoreCase))
+            if (reader.TokenType == XmlTokenType.StartElement && LocalNameIs(ref reader, "body"))
             {
                 break;
             }
@@ -133,63 +190,66 @@ internal static partial class OpmlParser
         return Head.Empty;
     }
 
-    public static async IAsyncEnumerable<OutlineNode> StreamOutlinesAsync(
-        Stream stream,
-        OpmlParserOptions options,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+    private static List<OutlineNode> CollectOutlines(byte[] buffer, OpmlParserOptions options, CancellationToken cancellationToken)
     {
+        var results = new List<OutlineNode>();
         var diagnostics = ImmutableList<ParseDiagnostic>.Empty.ToBuilder();
-        var settings = CreateXmlReaderSettings(options);
-
-        using var reader = XmlReader.Create(stream, settings);
+        var reader = new Utf8XmlReader(buffer, CreateReaderOptions(options));
 
         // Find body element
-        while (await reader.ReadAsync())
+        while (reader.Read())
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (reader.NodeType == XmlNodeType.Element && string.Equals(reader.LocalName, "body", StringComparison.OrdinalIgnoreCase))
+            if (reader.TokenType == XmlTokenType.StartElement && LocalNameIs(ref reader, "body"))
             {
                 break;
             }
         }
 
-        if (reader.NodeType != XmlNodeType.Element)
+        if (reader.TokenType != XmlTokenType.StartElement)
         {
-            yield break;
+            return results;
+        }
+
+        if (reader.IsEmptyElement)
+        {
+            return results;
         }
 
         var pathStack = new Stack<string>();
         var depthStack = new Stack<int>();
         var currentDepth = 0;
 
-        while (await reader.ReadAsync())
+        while (reader.Read())
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (reader.NodeType == XmlNodeType.Element && string.Equals(reader.LocalName, "outline", StringComparison.OrdinalIgnoreCase))
+            if (reader.TokenType == XmlTokenType.StartElement && LocalNameIs(ref reader, "outline"))
             {
+                var isEmpty = reader.IsEmptyElement;
+
                 if (currentDepth >= options.MaxDepth)
                 {
                     diagnostics.Add(ParseDiagnostic.Warning(ParseErrorCode.MaxDepthExceeded, $"Maximum depth {options.MaxDepth} exceeded"));
                     continue;
                 }
 
-                var outline = ParseOutlineElement(reader, options, diagnostics);
+                var outline = ParseOutlineElement(ref reader, options, diagnostics);
                 var parentPath = pathStack.Count > 0 ? string.Join("/", pathStack.Reverse()) : "";
 
-                yield return new OutlineNode(outline, currentDepth, parentPath);
+                results.Add(new OutlineNode(outline, currentDepth, parentPath));
 
-                if (!reader.IsEmptyElement)
+                if (!isEmpty)
                 {
                     pathStack.Push(outline.Text);
                     depthStack.Push(currentDepth);
                     currentDepth++;
                 }
             }
-            else if (reader.NodeType == XmlNodeType.EndElement)
+            else if (reader.TokenType == XmlTokenType.EndElement)
             {
-                if (string.Equals(reader.LocalName, "outline", StringComparison.OrdinalIgnoreCase))
+                if (LocalNameIs(ref reader, "outline"))
                 {
                     if (pathStack.Count > 0)
                     {
@@ -197,17 +257,73 @@ internal static partial class OpmlParser
                         currentDepth = depthStack.Pop();
                     }
                 }
-                else if (string.Equals(reader.LocalName, "body", StringComparison.OrdinalIgnoreCase))
+                else if (LocalNameIs(ref reader, "body"))
                 {
                     break;
                 }
             }
         }
+
+        return results;
     }
 
-    private static async Task<Head> ParseHeadAsync(
-        XmlReader reader,
-        OpmlParserOptions options,
+    private static bool LocalNameIs(ref Utf8XmlReader reader, string name)
+    {
+        var span = reader.LocalNameSpan;
+        Span<char> chars = stackalloc char[Math.Max(span.Length, 1)];
+        if (!System.Text.Encoding.UTF8.TryGetChars(span, chars, out var written))
+        {
+            return false;
+        }
+
+        return chars[..written].Equals(name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string GetLocalName(ref Utf8XmlReader reader)
+    {
+        return System.Text.Encoding.UTF8.GetString(reader.LocalNameSpan);
+    }
+
+    /// <summary>
+    /// Reads all attributes of the current start element, then returns the reader to the element.
+    /// </summary>
+    private static AttributeSet ReadAttributes(ref Utf8XmlReader reader)
+    {
+        var attributes = new List<KeyValuePair<string, string>>();
+
+        if (reader.HasAttributes)
+        {
+            while (reader.MoveToNextAttribute())
+            {
+                attributes.Add(new KeyValuePair<string, string>(GetLocalName(ref reader), reader.GetString() ?? string.Empty));
+            }
+
+            reader.MoveToElement();
+        }
+
+        return new AttributeSet(attributes);
+    }
+
+    private sealed class AttributeSet(List<KeyValuePair<string, string>> items)
+    {
+        public List<KeyValuePair<string, string>> Items { get; } = items;
+
+        public string? Get(string name)
+        {
+            foreach (var item in Items)
+            {
+                if (string.Equals(item.Key, name, StringComparison.Ordinal))
+                {
+                    return item.Value;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    private static Head ParseHead(
+        ref Utf8XmlReader reader,
         ImmutableList<ParseDiagnostic>.Builder diagnostics,
         CancellationToken cancellationToken)
     {
@@ -230,31 +346,21 @@ internal static partial class OpmlParser
             return Head.Empty;
         }
 
-        var depth = reader.Depth;
+        var depth = reader.CurrentDepth;
 
-        while (await reader.ReadAsync())
+        while (reader.Read())
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth)
+            if (reader.TokenType == XmlTokenType.EndElement && reader.CurrentDepth == depth)
             {
                 break;
             }
 
-            if (reader.NodeType == XmlNodeType.Element)
+            if (reader.TokenType == XmlTokenType.StartElement)
             {
-                var elementName = reader.LocalName.ToLowerInvariant();
-                var isEmptyElement = reader.IsEmptyElement;
-                string content;
-
-                if (isEmptyElement)
-                {
-                    content = string.Empty;
-                }
-                else
-                {
-                    content = await ReadElementTextAsync(reader);
-                }
+                var elementName = GetLocalName(ref reader).ToLowerInvariant();
+                var content = reader.IsEmptyElement ? string.Empty : ReadElementText(ref reader);
 
                 switch (elementName)
                 {
@@ -313,29 +419,29 @@ internal static partial class OpmlParser
             CustomElements: customElements.ToImmutable());
     }
 
-    private static async Task<string> ReadElementTextAsync(XmlReader reader)
+    private static string ReadElementText(ref Utf8XmlReader reader)
     {
-        var depth = reader.Depth;
+        var depth = reader.CurrentDepth;
         var textBuilder = new System.Text.StringBuilder();
 
-        while (await reader.ReadAsync())
+        while (reader.Read())
         {
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth)
+            if (reader.TokenType == XmlTokenType.EndElement && reader.CurrentDepth == depth)
             {
                 break;
             }
 
-            if (reader.NodeType == XmlNodeType.Text || reader.NodeType == XmlNodeType.CDATA)
+            if (reader.TokenType == XmlTokenType.Text || reader.TokenType == XmlTokenType.CData)
             {
-                textBuilder.Append(reader.Value);
+                textBuilder.Append(reader.GetString());
             }
         }
 
         return textBuilder.ToString();
     }
 
-    private static async Task<Body> ParseBodyAsync(
-        XmlReader reader,
+    private static Body ParseBody(
+        ref Utf8XmlReader reader,
         OpmlParserOptions options,
         ImmutableList<ParseDiagnostic>.Builder diagnostics,
         int currentDepth,
@@ -348,29 +454,28 @@ internal static partial class OpmlParser
             return Body.Empty;
         }
 
-        var depth = reader.Depth;
+        var depth = reader.CurrentDepth;
 
-        while (await reader.ReadAsync())
+        while (reader.Read())
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth)
+            if (reader.TokenType == XmlTokenType.EndElement && reader.CurrentDepth == depth)
             {
                 break;
             }
 
-            if (reader.NodeType == XmlNodeType.Element && string.Equals(reader.LocalName, "outline", StringComparison.OrdinalIgnoreCase))
+            if (reader.TokenType == XmlTokenType.StartElement && LocalNameIs(ref reader, "outline"))
             {
-                var outline = await ParseOutlineAsync(reader, options, diagnostics, currentDepth, cancellationToken);
-                outlines.Add(outline);
+                outlines.Add(ParseOutline(ref reader, options, diagnostics, currentDepth, cancellationToken));
             }
         }
 
         return new Body(outlines.ToImmutable());
     }
 
-    private static async Task<Outline> ParseOutlineAsync(
-        XmlReader reader,
+    private static Outline ParseOutline(
+        ref Utf8XmlReader reader,
         OpmlParserOptions options,
         ImmutableList<ParseDiagnostic>.Builder diagnostics,
         int currentDepth,
@@ -381,29 +486,29 @@ internal static partial class OpmlParser
             diagnostics.Add(ParseDiagnostic.Warning(ParseErrorCode.MaxDepthExceeded, $"Maximum depth {options.MaxDepth} exceeded"));
         }
 
-        var outline = ParseOutlineElement(reader, options, diagnostics);
+        var isEmpty = reader.IsEmptyElement;
+        var depth = reader.CurrentDepth;
+        var outline = ParseOutlineElement(ref reader, options, diagnostics);
 
-        if (reader.IsEmptyElement)
+        if (isEmpty)
         {
             return outline;
         }
 
         var children = ImmutableList<Outline>.Empty.ToBuilder();
-        var depth = reader.Depth;
 
-        while (await reader.ReadAsync())
+        while (reader.Read())
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth)
+            if (reader.TokenType == XmlTokenType.EndElement && reader.CurrentDepth == depth)
             {
                 break;
             }
 
-            if (reader.NodeType == XmlNodeType.Element && string.Equals(reader.LocalName, "outline", StringComparison.OrdinalIgnoreCase))
+            if (reader.TokenType == XmlTokenType.StartElement && LocalNameIs(ref reader, "outline"))
             {
-                var child = await ParseOutlineAsync(reader, options, diagnostics, currentDepth + 1, cancellationToken);
-                children.Add(child);
+                children.Add(ParseOutline(ref reader, options, diagnostics, currentDepth + 1, cancellationToken));
             }
         }
 
@@ -411,11 +516,13 @@ internal static partial class OpmlParser
     }
 
     private static Outline ParseOutlineElement(
-        XmlReader reader,
+        ref Utf8XmlReader reader,
         OpmlParserOptions options,
         ImmutableList<ParseDiagnostic>.Builder diagnostics)
     {
-        var text = reader.GetAttribute("text");
+        var attributes = ReadAttributes(ref reader);
+
+        var text = attributes.Get("text");
         var textRaw = text;
 
         if (string.IsNullOrEmpty(text))
@@ -434,18 +541,18 @@ internal static partial class OpmlParser
             text = text[..options.MaxStringLength];
         }
 
-        var type = reader.GetAttribute("type");
-        var isComment = ParseBool(reader.GetAttribute("isComment"), diagnostics);
-        var isBreakpoint = ParseBool(reader.GetAttribute("isBreakpoint"), diagnostics);
-        var created = ParseRfc822Date(reader.GetAttribute("created"), diagnostics);
-        var category = reader.GetAttribute("category");
-        var xmlUrl = reader.GetAttribute("xmlUrl");
-        var htmlUrl = reader.GetAttribute("htmlUrl");
-        var url = reader.GetAttribute("url");
-        var description = reader.GetAttribute("description");
-        var language = reader.GetAttribute("language");
-        var title = reader.GetAttribute("title");
-        var version = reader.GetAttribute("version");
+        var type = attributes.Get("type");
+        var isComment = ParseBool(attributes.Get("isComment"), diagnostics);
+        var isBreakpoint = ParseBool(attributes.Get("isBreakpoint"), diagnostics);
+        var created = ParseRfc822Date(attributes.Get("created"), diagnostics);
+        var category = attributes.Get("category");
+        var xmlUrl = attributes.Get("xmlUrl");
+        var htmlUrl = attributes.Get("htmlUrl");
+        var url = attributes.Get("url");
+        var description = attributes.Get("description");
+        var language = attributes.Get("language");
+        var title = attributes.Get("title");
+        var version = attributes.Get("version");
 
         // Collect custom attributes
         var customAttributes = ImmutableDictionary<string, string>.Empty.ToBuilder();
@@ -455,17 +562,12 @@ internal static partial class OpmlParser
             "xmlUrl", "htmlUrl", "url", "description", "language", "title", "version"
         };
 
-        if (reader.HasAttributes)
+        foreach (var (name, value) in attributes.Items)
         {
-            for (var i = 0; i < reader.AttributeCount; i++)
+            if (!knownAttributes.Contains(name))
             {
-                reader.MoveToAttribute(i);
-                if (!knownAttributes.Contains(reader.LocalName))
-                {
-                    customAttributes[reader.LocalName] = reader.Value;
-                }
+                customAttributes[name] = value;
             }
-            reader.MoveToElement();
         }
 
         return new Outline
@@ -550,18 +652,14 @@ internal static partial class OpmlParser
         return null;
     }
 
-    private static XmlReaderSettings CreateXmlReaderSettings(OpmlParserOptions options)
+    private static XmlReaderOptions CreateReaderOptions(OpmlParserOptions options)
     {
-        return new XmlReaderSettings
+        // XmlEssentials rejects DOCTYPE declarations outright, so entity expansion and external entities cannot occur.
+        return new XmlReaderOptions
         {
-            Async = true,
-            DtdProcessing = DtdProcessing.Prohibit,
-            XmlResolver = null,
-            MaxCharactersFromEntities = options.MaxStringLength,
-            MaxCharactersInDocument = options.MaxDocumentSize,
-            IgnoreWhitespace = true,
-            IgnoreComments = true,
-            IgnoreProcessingInstructions = true
+            MaxDocumentByteCount = (int)Math.Min(options.MaxDocumentSize, int.MaxValue),
+            WhitespaceHandling = XmlWhitespaceHandling.Insignificant,
+            CommentHandling = XmlCommentHandling.Skip
         };
     }
 

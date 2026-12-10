@@ -203,7 +203,7 @@ public class ParsingTests
         var result = await OpmlDocument.ParseAsync(stream);
 
         await Assert.That(result.IsSuccess).IsTrue();
-        // Note: XmlReader automatically decodes XML entities
+        // Note: the XML reader automatically decodes XML entities
         await Assert.That(result.Document!.Body.Outlines[0].Text).IsEqualTo("Tom & Jerry");
         await Assert.That(result.Document!.Body.Outlines[0].TextRaw).IsEqualTo("Tom & Jerry");
     }

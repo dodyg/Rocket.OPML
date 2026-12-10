@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <PackageId>Rocket.OPML</PackageId>
-    <Version>0.1-alpha</Version>
+    <Version>0.2.0</Version>
     <Authors>Dody Gunawinata</Authors>
     <Description>A modern .NET library for parsing, manipulating, and serializing OPML 2.0 documents</Description>
     <PackageTags>opml;xml;syndication;rss;outline</PackageTags>
@@ -21,6 +21,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Http" />
+    <PackageReference Include="XmlEssentials" />
   </ItemGroup>
 
   <ItemGroup>

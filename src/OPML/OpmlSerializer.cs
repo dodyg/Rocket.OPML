@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Text;
-using System.Xml;
+using CloudNimble.Text.Xml;
 
 namespace Rocket.OPML;
 
@@ -26,212 +26,208 @@ internal static class OpmlSerializer
             }
         }
 
-        var settings = new XmlWriterSettings
+        var options = new XmlWriterOptions
         {
-            Async = true,
-            Encoding = new UTF8Encoding(false),
-            Indent = true,
-            IndentChars = "  ",
-            NewLineChars = "\n",
-            NewLineHandling = NewLineHandling.Replace,
-            OmitXmlDeclaration = false
+            Indented = true,
+            IndentCharacter = ' ',
+            IndentSize = 2,
+            NewLine = "\n",
+            OmitXmlDeclaration = false,
+            EmitByteOrderMark = false
         };
 
-        await using var writer = XmlWriter.Create(stream, settings);
-
-        await writer.WriteStartDocumentAsync();
+        await using var writer = new Utf8XmlWriter(stream, options);
 
         // opml element
-        await writer.WriteStartElementAsync(null, "opml", null);
-        await writer.WriteAttributeStringAsync(null, "version", null, OpmlDocument.Version);
+        writer.WriteStartElement("opml");
+        writer.WriteAttributeString("version", OpmlDocument.Version);
 
         // head element
-        await WriteHeadAsync(writer, document.Head, cancellationToken);
+        WriteHead(writer, document.Head, cancellationToken);
 
         // body element
-        await WriteBodyAsync(writer, document.Body, cancellationToken);
+        WriteBody(writer, document.Body, cancellationToken);
 
-        await writer.WriteEndElementAsync(); // opml
-        await writer.WriteEndDocumentAsync();
-        await writer.FlushAsync();
+        writer.WriteEndElement(); // opml
+        await writer.FlushAsync(cancellationToken);
     }
 
-    private static async Task WriteHeadAsync(XmlWriter writer, Head head, CancellationToken cancellationToken)
+    private static void WriteHead(Utf8XmlWriter writer, Head head, CancellationToken cancellationToken)
     {
-        await writer.WriteStartElementAsync(null, "head", null);
+        writer.WriteStartElement("head");
 
         if (head.Title is not null)
         {
-            await WriteElementAsync(writer, "title", head.Title);
+            WriteElement(writer, "title", head.Title);
         }
 
         if (head.DateInfo.Created.HasValue)
         {
-            await WriteElementAsync(writer, "dateCreated", FormatRfc822Date(head.DateInfo.Created.Value));
+            WriteElement(writer, "dateCreated", FormatRfc822Date(head.DateInfo.Created.Value));
         }
 
         if (head.DateInfo.Modified.HasValue)
         {
-            await WriteElementAsync(writer, "dateModified", FormatRfc822Date(head.DateInfo.Modified.Value));
+            WriteElement(writer, "dateModified", FormatRfc822Date(head.DateInfo.Modified.Value));
         }
 
         if (head.OwnerInfo.Name is not null)
         {
-            await WriteElementAsync(writer, "ownerName", head.OwnerInfo.Name);
+            WriteElement(writer, "ownerName", head.OwnerInfo.Name);
         }
 
         if (head.OwnerInfo.Email is not null)
         {
-            await WriteElementAsync(writer, "ownerEmail", head.OwnerInfo.Email);
+            WriteElement(writer, "ownerEmail", head.OwnerInfo.Email);
         }
 
         if (head.OwnerInfo.Id is not null)
         {
-            await WriteElementAsync(writer, "ownerId", head.OwnerInfo.Id);
+            WriteElement(writer, "ownerId", head.OwnerInfo.Id);
         }
 
         if (head.Docs is not null)
         {
-            await WriteElementAsync(writer, "docs", head.Docs);
+            WriteElement(writer, "docs", head.Docs);
         }
 
         if (head.WindowState.Top.HasValue)
         {
-            await WriteElementAsync(writer, "windowTop", head.WindowState.Top.Value.ToString(CultureInfo.InvariantCulture));
+            WriteElement(writer, "windowTop", head.WindowState.Top.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (head.WindowState.Left.HasValue)
         {
-            await WriteElementAsync(writer, "windowLeft", head.WindowState.Left.Value.ToString(CultureInfo.InvariantCulture));
+            WriteElement(writer, "windowLeft", head.WindowState.Left.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (head.WindowState.Bottom.HasValue)
         {
-            await WriteElementAsync(writer, "windowBottom", head.WindowState.Bottom.Value.ToString(CultureInfo.InvariantCulture));
+            WriteElement(writer, "windowBottom", head.WindowState.Bottom.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (head.WindowState.Right.HasValue)
         {
-            await WriteElementAsync(writer, "windowRight", head.WindowState.Right.Value.ToString(CultureInfo.InvariantCulture));
+            WriteElement(writer, "windowRight", head.WindowState.Right.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (head.WindowState.VertScrollState.HasValue)
         {
-            await WriteElementAsync(writer, "vertScrollState", head.WindowState.VertScrollState.Value.ToString(CultureInfo.InvariantCulture));
+            WriteElement(writer, "vertScrollState", head.WindowState.VertScrollState.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         // Write custom elements
         foreach (var (name, value) in head.CustomElements)
         {
-            await WriteElementAsync(writer, name, value);
+            WriteElement(writer, name, value);
         }
 
-        await writer.WriteEndElementAsync(); // head
+        writer.WriteEndElement(); // head
     }
 
-    private static async Task WriteBodyAsync(XmlWriter writer, Body body, CancellationToken cancellationToken)
+    private static void WriteBody(Utf8XmlWriter writer, Body body, CancellationToken cancellationToken)
     {
-        await writer.WriteStartElementAsync(null, "body", null);
+        writer.WriteStartElement("body");
 
         foreach (var outline in body.Outlines)
         {
-            await WriteOutlineAsync(writer, outline, cancellationToken);
+            WriteOutline(writer, outline, cancellationToken);
         }
 
-        await writer.WriteEndElementAsync(); // body
+        writer.WriteEndElement(); // body
     }
 
-    private static async Task WriteOutlineAsync(XmlWriter writer, Outline outline, CancellationToken cancellationToken)
+    private static void WriteOutline(Utf8XmlWriter writer, Outline outline, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        await writer.WriteStartElementAsync(null, "outline", null);
+        writer.WriteStartElement("outline");
 
         // Use raw text if available, otherwise encode the text
         var textValue = outline.TextRaw ?? WebUtility.HtmlEncode(outline.Text);
-        await writer.WriteAttributeStringAsync(null, "text", null, textValue);
+        writer.WriteAttributeString("text", textValue);
 
         if (outline.Type is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "type", null, outline.Type);
+            writer.WriteAttributeString("type", outline.Type);
         }
 
         if (outline.IsComment.HasValue)
         {
-            await writer.WriteAttributeStringAsync(null, "isComment", null, outline.IsComment.Value.ToString().ToLowerInvariant());
+            writer.WriteAttributeString("isComment", outline.IsComment.Value.ToString().ToLowerInvariant());
         }
 
         if (outline.IsBreakpoint.HasValue)
         {
-            await writer.WriteAttributeStringAsync(null, "isBreakpoint", null, outline.IsBreakpoint.Value.ToString().ToLowerInvariant());
+            writer.WriteAttributeString("isBreakpoint", outline.IsBreakpoint.Value.ToString().ToLowerInvariant());
         }
 
         if (outline.Created.HasValue)
         {
-            await writer.WriteAttributeStringAsync(null, "created", null, FormatRfc822Date(outline.Created.Value));
+            writer.WriteAttributeString("created", FormatRfc822Date(outline.Created.Value));
         }
 
         if (outline.Categories.Count > 0)
         {
             var categoryString = string.Join(",", outline.Categories.Select(c => c.Original));
-            await writer.WriteAttributeStringAsync(null, "category", null, categoryString);
+            writer.WriteAttributeString("category", categoryString);
         }
 
         if (outline.XmlUrl is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "xmlUrl", null, outline.XmlUrl.Original);
+            writer.WriteAttributeString("xmlUrl", outline.XmlUrl.Original);
         }
 
         if (outline.HtmlUrl is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "htmlUrl", null, outline.HtmlUrl.Original);
+            writer.WriteAttributeString("htmlUrl", outline.HtmlUrl.Original);
         }
 
         if (outline.Url is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "url", null, outline.Url.Original);
+            writer.WriteAttributeString("url", outline.Url.Original);
         }
 
         if (outline.Description is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "description", null, outline.Description);
+            writer.WriteAttributeString("description", outline.Description);
         }
 
         if (outline.Language is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "language", null, outline.Language);
+            writer.WriteAttributeString("language", outline.Language);
         }
 
         if (outline.Title is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "title", null, outline.Title);
+            writer.WriteAttributeString("title", outline.Title);
         }
 
         if (outline.Version is not null)
         {
-            await writer.WriteAttributeStringAsync(null, "version", null, outline.Version);
+            writer.WriteAttributeString("version", outline.Version);
         }
 
         // Write custom attributes for round-tripping
         foreach (var (name, value) in outline.CustomAttributes)
         {
-            await writer.WriteAttributeStringAsync(null, name, null, value);
+            writer.WriteAttributeString(name, value);
         }
 
         // Write children
         foreach (var child in outline.Children)
         {
-            await WriteOutlineAsync(writer, child, cancellationToken);
+            WriteOutline(writer, child, cancellationToken);
         }
 
-        await writer.WriteEndElementAsync(); // outline
+        writer.WriteEndElement(); // outline
     }
 
-    private static async Task WriteElementAsync(XmlWriter writer, string name, string value)
+    private static void WriteElement(Utf8XmlWriter writer, string name, string value)
     {
-        await writer.WriteStartElementAsync(null, name, null);
-        await writer.WriteStringAsync(value);
-        await writer.WriteEndElementAsync();
+        writer.WriteStartElement(name);
+        writer.WriteStringValue(value);
+        writer.WriteEndElement();
     }
 
     private static string FormatRfc822Date(DateTimeOffset date)
