@@ -19,6 +19,8 @@ public enum ParseErrorCode
     MissingBody = 1003,
     /// <summary>Missing head element.</summary>
     MissingHead = 1004,
+    /// <summary>The XML declaration specifies an unsupported encoding.</summary>
+    UnsupportedEncoding = 1005,
 
     // Attribute errors (1100-1199)
     /// <summary>Missing required text attribute on outline.</summary>

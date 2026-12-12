@@ -6,6 +6,36 @@ namespace OPML.Tests;
 public class ParsingTests
 {
     [Test]
+    public async Task ParseAsync_Iso88591Declaration_TranscodesToUtf8()
+    {
+        const string xml = """
+            <?xml version="1.0" encoding="ISO-8859-1"?>
+            <opml version="2.0">
+              <head><title>Example</title></head>
+              <body><outline text="Café" url="https://example.org/post.md"/></body>
+            </opml>
+            """;
+
+        using var stream = new MemoryStream(Encoding.Latin1.GetBytes(xml));
+        var result = await OpmlDocument.ParseAsync(stream);
+
+        await Assert.That(result.IsSuccess).IsTrue();
+        await Assert.That(result.Document!.Body.Outlines[0].Text).IsEqualTo("Café");
+    }
+
+    [Test]
+    public async Task ParseAsync_UnsupportedEncoding_ReturnsDiagnostic()
+    {
+        const string xml = """<?xml version="1.0" encoding="x-bogus"?><opml version="2.0"><body/></opml>""";
+
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(xml));
+        var result = await OpmlDocument.ParseAsync(stream);
+
+        await Assert.That(result.IsSuccess).IsFalse();
+        await Assert.That(result.Errors.First().Code).IsEqualTo(ParseErrorCode.UnsupportedEncoding);
+    }
+
+    [Test]
     public async Task ParseAsync_BasicDocument_ReturnsSuccessResult()
     {
         var opml = """

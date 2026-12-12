@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using CloudNimble.Text.Xml;
 using Microsoft.Extensions.Logging;
 
@@ -31,6 +32,12 @@ internal static partial class OpmlParser
         CancellationToken cancellationToken)
     {
         var buffer = await ReadAllBytesAsync(stream, options, cancellationToken);
+
+        if (!TryNormalizeEncoding(buffer, options, out buffer, out var encodingError))
+        {
+            return ParseResult<OpmlDocument>.Failure(ParseErrorCode.UnsupportedEncoding, encodingError!);
+        }
+
         return ParseCore(buffer, options, cancellationToken);
     }
 
@@ -40,6 +47,7 @@ internal static partial class OpmlParser
         CancellationToken cancellationToken)
     {
         var buffer = await ReadAllBytesAsync(stream, options, cancellationToken);
+        TryNormalizeEncoding(buffer, options, out buffer, out _);
         return GetHeadCore(buffer, options, cancellationToken);
     }
 
@@ -49,6 +57,7 @@ internal static partial class OpmlParser
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var buffer = await ReadAllBytesAsync(stream, options, cancellationToken);
+        TryNormalizeEncoding(buffer, options, out buffer, out _);
 
         // Utf8XmlReader is a ref struct and cannot live across a yield, so the outlines are
         // collected synchronously from the in-memory buffer and then yielded.
@@ -84,6 +93,71 @@ internal static partial class OpmlParser
         }
 
         return memory.ToArray();
+    }
+
+    [GeneratedRegex("""^\uFEFF?\s*<\?xml\s[^>]*?encoding\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOptions.IgnoreCase)]
+    private static partial Regex XmlDeclarationEncodingRegex();
+
+    /// <summary>
+    /// XmlEssentials only reads UTF-8. When the XML declaration names another supported encoding,
+    /// decode the input accordingly and re-encode it as UTF-8 with an updated declaration.
+    /// On failure the original buffer is returned unchanged.
+    /// </summary>
+    private static bool TryNormalizeEncoding(byte[] buffer, OpmlParserOptions options, out byte[] result, out string? error)
+    {
+        result = buffer;
+        error = null;
+
+        // Inspect only the XML declaration, which is ASCII-compatible in the encodings we support.
+        var headLength = Math.Min(buffer.Length, 512);
+        var head = System.Text.Encoding.Latin1.GetString(buffer, 0, headLength);
+        var match = XmlDeclarationEncodingRegex().Match(head);
+
+        if (!match.Success)
+        {
+            return true;
+        }
+
+        var name = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
+
+        if (string.Equals(name, "utf-8", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "utf8", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        System.Text.Encoding? encoding;
+        try
+        {
+            encoding = System.Text.Encoding.GetEncoding(name);
+        }
+        catch (ArgumentException)
+        {
+            encoding = System.Text.CodePagesEncodingProvider.Instance.GetEncoding(name);
+        }
+
+        // Only single-byte encodings are supported; UTF-16/32 and multi-byte encodings cannot be sniffed this way.
+        if (encoding is null || !encoding.IsSingleByte)
+        {
+            error = $"XML encoding '{name}' is not supported";
+            return false;
+        }
+
+        var text = encoding.GetString(buffer);
+        var groups = XmlDeclarationEncodingRegex().Match(text).Groups;
+        var value = groups[1].Success ? groups[1] : groups[2];
+        text = string.Concat(text.AsSpan(0, value.Index), "UTF-8", text.AsSpan(value.Index + value.Length)).TrimStart('\uFEFF');
+
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+
+        if (options.MaxDocumentSize > 0 && bytes.Length > options.MaxDocumentSize)
+        {
+            error = "Document exceeds maximum size limit after transcoding to UTF-8";
+            return false;
+        }
+
+        result = bytes;
+        return true;
     }
 
     private static ParseResult<OpmlDocument> ParseCore(byte[] buffer, OpmlParserOptions options, CancellationToken cancellationToken)
